@@ -46,6 +46,7 @@ fn parse_temperature(s: &str) -> std::result::Result<f64, String> {
 }
 
 mod agent;
+mod appliance;
 mod approval;
 mod auth;
 mod channels;
@@ -85,7 +86,7 @@ use config::Config;
 // Re-export so binary modules can use crate::<CommandEnum> while keeping a single source of truth.
 pub use zeroclaw::{
     ChannelCommands, CronCommands, GatewayCommands, HardwareCommands, IntegrationCommands,
-    MigrateCommands, PeripheralCommands, ServiceCommands, SkillCommands,
+    MigrateCommands, PeripheralCommands, ServiceCommands, SkillCommands, StationCommands,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -233,6 +234,12 @@ Examples:
         /// Host to bind to; defaults to config gateway.host
         #[arg(long)]
         host: Option<String>,
+    },
+
+    /// Start or inspect NeoHUman Station
+    Station {
+        #[command(subcommand)]
+        station_command: Option<zeroclaw::StationCommands>,
     },
 
     /// Manage OS service lifecycle (launchd/systemd user service)
@@ -890,6 +897,27 @@ async fn main() -> Result<()> {
             }
             daemon::run(config, host, port).await
         }
+
+        Commands::Station { station_command } => match station_command {
+            Some(zeroclaw::StationCommands::Status) => {
+                let report = appliance::initialize_station(&config).await?;
+                println!("{}", appliance::station_status_summary(&config, &report));
+                Ok(())
+            }
+            Some(zeroclaw::StationCommands::Pause { worker_id }) => {
+                appliance::pause_worker(&config, &worker_id).await
+            }
+            Some(zeroclaw::StationCommands::Resume { worker_id }) => {
+                appliance::resume_worker(&config, &worker_id).await
+            }
+            Some(zeroclaw::StationCommands::MarkLoginComplete { worker_id }) => {
+                appliance::mark_login_complete(&config, &worker_id).await
+            }
+            Some(zeroclaw::StationCommands::MarkChallengeComplete { worker_id }) => {
+                appliance::mark_challenge_complete(&config, &worker_id).await
+            }
+            Some(zeroclaw::StationCommands::Start) | None => appliance::run_station(config).await,
+        },
 
         Commands::Status => {
             println!("🦀 ZeroClaw Status");

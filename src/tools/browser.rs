@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::ToSocketAddrs;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +63,7 @@ pub struct BrowserTool {
     security: Arc<SecurityPolicy>,
     allowed_domains: Vec<String>,
     session_name: Option<String>,
+    launch_options: Option<ManagedBrowserLaunchOptions>,
     backend: String,
     native_headless: bool,
     native_webdriver_url: String,
@@ -77,6 +79,23 @@ enum BrowserBackendKind {
     RustNative,
     ComputerUse,
     Auto,
+}
+
+/// Worker-scoped launch configuration for managed browser sessions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedBrowserLaunchOptions {
+    pub session_name: String,
+    pub headless: bool,
+    pub browser_binary_path: Option<String>,
+    pub user_data_dir: PathBuf,
+    pub locale: String,
+    pub timezone: String,
+    pub user_agent: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub window_origin_x: i32,
+    pub window_origin_y: i32,
+    pub zoom_percent: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,10 +221,11 @@ impl BrowserTool {
         allowed_domains: Vec<String>,
         session_name: Option<String>,
     ) -> Self {
-        Self::new_with_backend(
+        Self::new_with_backend_and_launch_options(
             security,
             allowed_domains,
             session_name,
+            None,
             "agent_browser".into(),
             true,
             "http://127.0.0.1:9515".into(),
@@ -225,10 +245,36 @@ impl BrowserTool {
         native_chrome_path: Option<String>,
         computer_use: ComputerUseConfig,
     ) -> Self {
+        Self::new_with_backend_and_launch_options(
+            security,
+            allowed_domains,
+            session_name,
+            None,
+            backend,
+            native_headless,
+            native_webdriver_url,
+            native_chrome_path,
+            computer_use,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_backend_and_launch_options(
+        security: Arc<SecurityPolicy>,
+        allowed_domains: Vec<String>,
+        session_name: Option<String>,
+        launch_options: Option<ManagedBrowserLaunchOptions>,
+        backend: String,
+        native_headless: bool,
+        native_webdriver_url: String,
+        native_chrome_path: Option<String>,
+        computer_use: ComputerUseConfig,
+    ) -> Self {
         Self {
             security,
             allowed_domains: normalize_domains(allowed_domains),
             session_name,
+            launch_options,
             backend,
             native_headless,
             native_webdriver_url,
@@ -237,6 +283,10 @@ impl BrowserTool {
             #[cfg(feature = "browser-native")]
             native_state: tokio::sync::Mutex::new(native_backend::NativeBrowserState::default()),
         }
+    }
+
+    pub fn launch_options(&self) -> Option<&ManagedBrowserLaunchOptions> {
+        self.launch_options.as_ref()
     }
 
     /// Check if agent-browser CLI is available
@@ -639,6 +689,7 @@ impl BrowserTool {
                     self.native_headless,
                     &self.native_webdriver_url,
                     self.native_chrome_path.as_deref(),
+                    self.launch_options.as_ref(),
                 )
                 .await;
 
@@ -656,6 +707,7 @@ impl BrowserTool {
                             self.native_headless,
                             &self.native_webdriver_url,
                             self.native_chrome_path.as_deref(),
+                            self.launch_options.as_ref(),
                         )
                         .await
                         .with_context(|| "rust_native backend retry after session reset failed")?
@@ -862,6 +914,44 @@ impl BrowserTool {
             ResolvedBackend::ComputerUse => anyhow::bail!(
                 "Internal error: computer_use backend must be handled before BrowserAction parsing"
             ),
+        }
+    }
+
+    /// Execute a structured browser action without going through JSON tool arguments.
+    pub async fn execute_structured_action(
+        &self,
+        action: BrowserAction,
+    ) -> anyhow::Result<ToolResult> {
+        let backend = self.resolve_backend().await?;
+        self.execute_action(action, backend).await
+    }
+
+    /// Ensure the configured backend has a live managed browser session.
+    pub async fn launch_managed_session(&self) -> anyhow::Result<()> {
+        let backend = self.resolve_backend().await?;
+        match backend {
+            ResolvedBackend::RustNative => {
+                #[cfg(feature = "browser-native")]
+                {
+                    let mut state = self.native_state.lock().await;
+                    state
+                        .ensure_session(
+                            self.native_headless,
+                            &self.native_webdriver_url,
+                            self.native_chrome_path.as_deref(),
+                            self.launch_options.as_ref(),
+                        )
+                        .await?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "browser-native"))]
+                {
+                    anyhow::bail!(
+                        "Rust-native browser backend is not compiled. Rebuild with --features browser-native"
+                    )
+                }
+            }
+            ResolvedBackend::AgentBrowser | ResolvedBackend::ComputerUse => Ok(()),
         }
     }
 
@@ -1088,7 +1178,7 @@ impl Tool for BrowserTool {
 
 #[cfg(feature = "browser-native")]
 mod native_backend {
-    use super::BrowserAction;
+    use super::{BrowserAction, ManagedBrowserLaunchOptions};
     use anyhow::{Context, Result};
     use base64::Engine;
     use fantoccini::actions::{InputSource, MouseActions, PointerAction};
@@ -1119,10 +1209,11 @@ mod native_backend {
             headless: bool,
             webdriver_url: &str,
             chrome_path: Option<&str>,
+            launch_options: Option<&ManagedBrowserLaunchOptions>,
         ) -> Result<Value> {
             match action {
                 BrowserAction::Open { url } => {
-                    self.ensure_session(headless, webdriver_url, chrome_path)
+                    self.ensure_session(headless, webdriver_url, chrome_path, launch_options)
                         .await?;
                     let client = self.active_client()?;
                     client
@@ -1447,6 +1538,7 @@ mod native_backend {
             headless: bool,
             webdriver_url: &str,
             chrome_path: Option<&str>,
+            launch_options: Option<&ManagedBrowserLaunchOptions>,
         ) -> Result<()> {
             if self.client.is_some() {
                 return Ok(());
@@ -1455,17 +1547,75 @@ mod native_backend {
             let mut capabilities: Map<String, Value> = Map::new();
             let mut chrome_options: Map<String, Value> = Map::new();
             let mut args: Vec<Value> = Vec::new();
+            let launch = launch_options
+                .cloned()
+                .unwrap_or_else(|| ManagedBrowserLaunchOptions {
+                    session_name: "zeroclaw".to_string(),
+                    headless,
+                    browser_binary_path: chrome_path.map(ToOwned::to_owned),
+                    user_data_dir: std::path::PathBuf::new(),
+                    locale: "en-US".to_string(),
+                    timezone: "UTC".to_string(),
+                    user_agent: "ZeroClaw/1.0".to_string(),
+                    viewport_width: 1280,
+                    viewport_height: 900,
+                    window_origin_x: 0,
+                    window_origin_y: 0,
+                    zoom_percent: 100,
+                });
 
-            if headless {
+            if launch.headless {
                 args.push(Value::String("--headless=new".to_string()));
                 args.push(Value::String("--disable-gpu".to_string()));
+            }
+
+            if !launch.user_data_dir.as_os_str().is_empty() {
+                args.push(Value::String(format!(
+                    "--user-data-dir={}",
+                    launch.user_data_dir.display()
+                )));
+            }
+            args.push(Value::String(format!(
+                "--window-size={},{}",
+                launch.viewport_width, launch.viewport_height
+            )));
+            args.push(Value::String(format!(
+                "--window-position={},{}",
+                launch.window_origin_x, launch.window_origin_y
+            )));
+            if !launch.locale.trim().is_empty() {
+                args.push(Value::String(format!("--lang={}", launch.locale.trim())));
+            }
+            if !launch.user_agent.trim().is_empty() {
+                args.push(Value::String(format!(
+                    "--user-agent={}",
+                    launch.user_agent.trim()
+                )));
+            }
+            if launch.zoom_percent != 100 {
+                let scale = f64::from(launch.zoom_percent) / 100.0;
+                args.push(Value::String(format!(
+                    "--force-device-scale-factor={scale}"
+                )));
+            }
+
+            let mut prefs = Map::new();
+            if !launch.locale.trim().is_empty() {
+                prefs.insert(
+                    "intl.accept_languages".to_string(),
+                    Value::String(launch.locale.clone()),
+                );
             }
 
             if !args.is_empty() {
                 chrome_options.insert("args".to_string(), Value::Array(args));
             }
 
-            if let Some(path) = chrome_path {
+            if !prefs.is_empty() {
+                chrome_options.insert("prefs".to_string(), Value::Object(prefs));
+            }
+
+            if let Some(path) = launch.browser_binary_path.as_deref().or(chrome_path) {
                 let trimmed = path.trim();
                 if !trimmed.is_empty() {
                     chrome_options.insert("binary".to_string(), Value::String(trimmed.to_string()));
@@ -1495,6 +1645,41 @@ mod native_backend {
                 })?;
 
             self.client = Some(client);
+
+            let client = self.active_client()?;
+            let _ = client
+                .execute(
+                    r#"
+(() => {
+  try {
+    if (typeof window.moveTo === "function") {
+      window.moveTo(arguments[0], arguments[1]);
+    }
+    if (typeof window.resizeTo === "function") {
+      window.resizeTo(arguments[2], arguments[3]);
+    }
+    if (document && document.documentElement) {
+      document.documentElement.lang = arguments[4];
+    }
+    if (document && document.body && arguments[5] !== "100%") {
+      document.body.style.zoom = arguments[5];
+    }
+    return true;
+  } catch (_error) {
+    return false;
+  }
+})()
+"#,
+                    vec![
+                        json!(launch.window_origin_x),
+                        json!(launch.window_origin_y),
+                        json!(launch.viewport_width),
+                        json!(launch.viewport_height),
+                        json!(launch.locale),
+                        json!(format!("{}%", launch.zoom_percent)),
+                    ],
+                )
+                .await;
             Ok(())
         }
 

@@ -39,6 +39,7 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
 pub mod agent;
+pub mod appliance;
 pub(crate) mod approval;
 pub(crate) mod auth;
 pub mod channels;
@@ -153,6 +154,35 @@ pub enum ServiceCommands {
     Status,
     /// Uninstall daemon service unit
     Uninstall,
+}
+
+/// NeoHUman Station management subcommands
+#[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StationCommands {
+    /// Start the NeoHUman Station supervisor runtime
+    Start,
+    /// Print the configured worker layout and station state
+    Status,
+    /// Pause one worker without closing its browser session
+    Pause {
+        /// Stable station worker id
+        worker_id: String,
+    },
+    /// Resume one paused worker
+    Resume {
+        /// Stable station worker id
+        worker_id: String,
+    },
+    /// Mark manual login as complete for one worker
+    MarkLoginComplete {
+        /// Stable station worker id
+        worker_id: String,
+    },
+    /// Mark manual challenge handling as complete for one worker
+    MarkChallengeComplete {
+        /// Stable station worker id
+        worker_id: String,
+    },
 }
 
 /// Channel management subcommands
